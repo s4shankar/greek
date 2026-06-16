@@ -3,46 +3,88 @@ import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
 from scipy.stats import norm
-import io
+import re
 
-# -----------------------------
-# Core analytics functions
-# -----------------------------
+# ------------------------------------------------------------
+# Helper: clean price strings (remove trailing 's' or other)
+# ------------------------------------------------------------
+def clean_price(val):
+    if isinstance(val, str):
+        val = val.strip()
+        # remove trailing 's' (e.g., "247.40s" -> "247.40")
+        val = re.sub(r's$', '', val)
+    try:
+        return float(val)
+    except:
+        return np.nan
 
+# ------------------------------------------------------------
+# Load and reshape CSV (handles duplicate column names)
+# ------------------------------------------------------------
 def load_sheet(uploaded_file):
-    """Load CSV from uploaded file and reshape to long format."""
-    df = pd.read_csv(uploaded_file)
+    # Read CSV; pandas will rename duplicate columns automatically
+    df = pd.read_csv(uploaded_file, header=0)
+    
+    # Identify the two blocks:
+    # Columns 0-8 are Calls, column 9 is 'Strike', columns 10-18 are Puts
+    # (pandas may have renamed duplicates with .1, .2 etc., but we use iloc)
+    call_df = df.iloc[:, :9].copy()
+    put_df  = df.iloc[:, 10:19].copy()
+    
+    # Rename columns to our standard names
     call_cols = ['Price', 'IV', 'Delta', 'Gamma', 'Theta', 'Vega', 'IV_Skew', 'Type', 'Last_Trade']
     put_cols  = ['Price', 'IV', 'Delta', 'Gamma', 'Theta', 'Vega', 'IV_Skew', 'Type', 'Last_Trade']
     
-    call_df = df.iloc[:, :9].copy()
     call_df.columns = call_cols
-    call_df['Strike'] = df['Strike']
+    put_df.columns  = put_cols
     
-    put_df = df.iloc[:, 10:19].copy()
-    put_df.columns = put_cols
-    put_df['Strike'] = df['Strike']
+    # Add strike column (it's at position 9)
+    call_df['Strike'] = df.iloc[:, 9]
+    put_df['Strike']  = df.iloc[:, 9]
     
+    # Set option type
     call_df['Type'] = 'Call'
-    put_df['Type'] = 'Put'
+    put_df['Type']  = 'Put'
     
+    # Combine
     options = pd.concat([call_df, put_df], ignore_index=True)
-    numeric_cols = ['Price', 'IV', 'Delta', 'Gamma', 'Theta', 'Vega', 'IV_Skew']
+    
+    # Clean price column (remove trailing 's')
+    options['Price'] = options['Price'].apply(clean_price)
+    
+    # Convert numeric columns
+    numeric_cols = ['IV', 'Delta', 'Gamma', 'Theta', 'Vega', 'IV_Skew']
     for col in numeric_cols:
         options[col] = pd.to_numeric(options[col], errors='coerce')
     options['Strike'] = pd.to_numeric(options['Strike'], errors='coerce')
+    
+    # Drop rows with missing critical data
     options = options.dropna(subset=['Price', 'IV', 'Strike'])
+    
+    # Ensure IV is in percent (already numeric)
     return options
 
+# ------------------------------------------------------------
+# Estimate underlying from ATM call‑put parity
+# ------------------------------------------------------------
 def estimate_underlying(options):
-    pivot = options.pivot(index='Strike', columns='Type', values='Price')
-    pivot = pivot.dropna()
-    pivot['diff'] = np.abs(pivot['Call'] - pivot['Put'])
-    return pivot['diff'].idxmin()
+    try:
+        pivot = options.pivot(index='Strike', columns='Type', values='Price')
+        pivot = pivot.dropna()
+        if pivot.empty:
+            raise ValueError("No valid call/put pairs found.")
+        pivot['diff'] = np.abs(pivot['Call'] - pivot['Put'])
+        return pivot['diff'].idxmin()
+    except KeyError as e:
+        st.error(f"Column missing in pivot: {e}. Available columns: {pivot.columns.tolist() if 'pivot' in locals() else 'N/A'}")
+        raise
 
+# ------------------------------------------------------------
+# Black‑Scholes Greeks + Vanna & Charm
+# ------------------------------------------------------------
 def compute_greeks(options, S, T, r=0.0, q=0.0):
     greeks = options.copy()
-    greeks['IV'] = greeks['IV'] / 100.0
+    greeks['IV'] = greeks['IV'] / 100.0  # convert from percentage
     K = greeks['Strike'].values
     sigma = greeks['IV'].values
     
@@ -75,12 +117,18 @@ def compute_greeks(options, S, T, r=0.0, q=0.0):
     
     return greeks
 
+# ------------------------------------------------------------
+# Compare two snapshots
+# ------------------------------------------------------------
 def compare_sheets(df1, df2, label1='Old', label2='New'):
     merged = pd.merge(df1, df2, on=['Strike', 'Type'], suffixes=(f'_{label1}', f'_{label2}'))
     for greek in ['Delta', 'Gamma', 'Theta', 'Vega', 'Vanna', 'Charm']:
         merged[f'diff_{greek}'] = merged[f'{greek}_{label2}'] - merged[f'{greek}_{label1}']
     return merged
 
+# ------------------------------------------------------------
+# Plotting
+# ------------------------------------------------------------
 def plot_differences(merged, label1, label2):
     greeks = ['Delta', 'Gamma', 'Theta', 'Vega', 'Vanna', 'Charm']
     types = ['Call', 'Put']
@@ -112,17 +160,16 @@ def plot_differences(merged, label1, label2):
     plt.tight_layout(rect=[0, 0, 1, 0.96])
     return fig
 
-# -----------------------------
+# ------------------------------------------------------------
 # Streamlit UI
-# -----------------------------
-
+# ------------------------------------------------------------
 st.set_page_config(page_title="Greek Comparator", layout="wide")
 st.title("📊 Option Greeks Comparator (with Vanna & Charm)")
 
 st.markdown("""
 Upload two snapshots of option Greek data (CSV files from Barchart).  
-The app will compute the changes in **Delta, Gamma, Theta, Vega, Vanna, and Charm**  
-between the two time points, and show you a detailed chart and summary.
+The app computes the **changes** in Delta, Gamma, Theta, Vega, **Vanna**, and **Charm**  
+between the two time points.
 """)
 
 col1, col2 = st.columns(2)
@@ -141,11 +188,11 @@ if st.button("🚀 Run Comparison"):
     else:
         with st.spinner("Processing..."):
             try:
-                # Load and process
+                # Load
                 options_old = load_sheet(old_file)
                 options_new = load_sheet(new_file)
                 
-                # Estimate underlying from old
+                # Estimate underlying from old snapshot
                 S = estimate_underlying(options_old)
                 T = dte / 365.0
                 
@@ -153,10 +200,10 @@ if st.button("🚀 Run Comparison"):
                 greeks_old = compute_greeks(options_old, S, T)
                 greeks_new = compute_greeks(options_new, S, T)
                 
-                # Merge
+                # Merge and compute differences
                 merged = compare_sheets(greeks_old, greeks_new, label1='Old', label2='New')
                 
-                # ---- Show summary ----
+                # ---- Summary ----
                 st.subheader("📋 Summary of Largest Changes")
                 summary = f"**Underlying estimated at:** {S:.2f}\n\n"
                 summary += "**Top 5 largest absolute changes per Greek:**\n"
@@ -170,7 +217,7 @@ if st.button("🚀 Run Comparison"):
                         summary += "No data\n"
                 st.text(summary)
                 
-                # ---- Show chart ----
+                # ---- Chart ----
                 st.subheader("📈 Greek Difference Chart")
                 fig = plot_differences(merged, 'Old', 'New')
                 st.pyplot(fig)
