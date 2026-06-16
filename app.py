@@ -6,39 +6,44 @@ from scipy.stats import norm
 import re
 
 # ------------------------------------------------------------
-# Helper: clean price strings (remove trailing 's' or other)
+# Helper: clean price strings
 # ------------------------------------------------------------
 def clean_price(val):
     if isinstance(val, str):
         val = val.strip()
-        # remove trailing 's' (e.g., "247.40s" -> "247.40")
+        # remove trailing 's' (e.g., "247.40s")
         val = re.sub(r's$', '', val)
+        # remove commas if any
+        val = val.replace(',', '')
     try:
         return float(val)
     except:
         return np.nan
 
 # ------------------------------------------------------------
-# Load and reshape CSV (handles duplicate column names)
+# Load and reshape CSV (robust version)
 # ------------------------------------------------------------
 def load_sheet(uploaded_file):
-    # Read CSV; pandas will rename duplicate columns automatically
-    df = pd.read_csv(uploaded_file, header=0)
+    # Read CSV, skip the last row (the "Downloaded from..." line)
+    df = pd.read_csv(uploaded_file, header=0, skipfooter=1, engine='python')
     
-    # Identify the two blocks:
-    # Columns 0-8 are Calls, column 9 is 'Strike', columns 10-18 are Puts
-    # (pandas may have renamed duplicates with .1, .2 etc., but we use iloc)
+    # Check if we have at least 19 columns
+    if df.shape[1] < 19:
+        st.error(f"CSV has only {df.shape[1]} columns. Expected at least 19.")
+        st.stop()
+    
+    # Extract call block (columns 0-8)
     call_df = df.iloc[:, :9].copy()
+    # Extract put block (columns 10-18)
     put_df  = df.iloc[:, 10:19].copy()
     
-    # Rename columns to our standard names
+    # Rename columns to standard names
     call_cols = ['Price', 'IV', 'Delta', 'Gamma', 'Theta', 'Vega', 'IV_Skew', 'Type', 'Last_Trade']
     put_cols  = ['Price', 'IV', 'Delta', 'Gamma', 'Theta', 'Vega', 'IV_Skew', 'Type', 'Last_Trade']
-    
     call_df.columns = call_cols
     put_df.columns  = put_cols
     
-    # Add strike column (it's at position 9)
+    # Add strike column (column 9)
     call_df['Strike'] = df.iloc[:, 9]
     put_df['Strike']  = df.iloc[:, 9]
     
@@ -49,7 +54,7 @@ def load_sheet(uploaded_file):
     # Combine
     options = pd.concat([call_df, put_df], ignore_index=True)
     
-    # Clean price column (remove trailing 's')
+    # Clean price column
     options['Price'] = options['Price'].apply(clean_price)
     
     # Convert numeric columns
@@ -58,35 +63,40 @@ def load_sheet(uploaded_file):
         options[col] = pd.to_numeric(options[col], errors='coerce')
     options['Strike'] = pd.to_numeric(options['Strike'], errors='coerce')
     
-    # Drop rows with missing critical data
+    # Drop rows where critical data is missing
     options = options.dropna(subset=['Price', 'IV', 'Strike'])
     
-    # Ensure IV is in percent (already numeric)
+    # Convert IV from percentage to decimal
+    options['IV'] = options['IV'] / 100.0
+    
+    # Optional: Show debug info (remove later if not needed)
+    st.write(f"Loaded {len(options)} option rows.")
+    st.write(f"Unique strikes: {sorted(options['Strike'].unique())}")
+    st.write(f"Call count: {len(options[options['Type']=='Call'])}")
+    st.write(f"Put count: {len(options[options['Type']=='Put'])}")
+    
     return options
 
 # ------------------------------------------------------------
 # Estimate underlying from ATM call‑put parity
 # ------------------------------------------------------------
 def estimate_underlying(options):
-    try:
-        pivot = options.pivot(index='Strike', columns='Type', values='Price')
-        pivot = pivot.dropna()
-        if pivot.empty:
-            raise ValueError("No valid call/put pairs found.")
-        pivot['diff'] = np.abs(pivot['Call'] - pivot['Put'])
-        return pivot['diff'].idxmin()
-    except KeyError as e:
-        st.error(f"Column missing in pivot: {e}. Available columns: {pivot.columns.tolist() if 'pivot' in locals() else 'N/A'}")
-        raise
+    pivot = options.pivot(index='Strike', columns='Type', values='Price')
+    pivot = pivot.dropna()
+    if pivot.empty:
+        # Fallback: use the strike closest to the average of all prices?
+        st.warning("No call/put pair found. Using median strike as underlying.")
+        return options['Strike'].median()
+    pivot['diff'] = np.abs(pivot['Call'] - pivot['Put'])
+    return pivot['diff'].idxmin()
 
 # ------------------------------------------------------------
 # Black‑Scholes Greeks + Vanna & Charm
 # ------------------------------------------------------------
 def compute_greeks(options, S, T, r=0.0, q=0.0):
     greeks = options.copy()
-    greeks['IV'] = greeks['IV'] / 100.0  # convert from percentage
     K = greeks['Strike'].values
-    sigma = greeks['IV'].values
+    sigma = greeks['IV'].values  # already decimal
     
     d1 = (np.log(S / K) + (r - q + 0.5 * sigma**2) * T) / (sigma * np.sqrt(T))
     d2 = d1 - sigma * np.sqrt(T)
